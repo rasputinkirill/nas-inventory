@@ -1,0 +1,25 @@
+# Абсолютные пути к выделенному клону Git и точке монтирования CIFS
+repository = "/var/lib/nas-inventory"
+mount = "/mnt/nas/public"
+
+# При достижении порогов утилита пишет предупреждение в журнал
+[limits]
+commits = 1000
+bytes = 100000000
+
+# Таймауты отдельных операций Git в секундах
+[timeouts]
+git = 60
+push = 240
+
+# directory задаётся относительно mount
+# snapshot опциональный параметр
+# По умолчанию snapshot получает имя последнего каталога в directory с суффиксом .txt
+[[sources]]
+directory = "Movies"
+
+[[sources]]
+directory = "Music"
+
+[[sources]]
+directory = "Software"

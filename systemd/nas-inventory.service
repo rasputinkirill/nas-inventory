@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish NAS directory inventory
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=nas-inventory
+ExecStart=/usr/bin/python3 /opt/nas-inventory/inventory.py --config /etc/nas-inventory/config.toml
+TimeoutStartSec=30min
+TimeoutStopSec=30s
+StandardOutput=journal
+StandardError=journal
