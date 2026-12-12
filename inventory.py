@@ -8,6 +8,7 @@ from glob import escape as escape_glob
 import json
 import logging
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import signal
@@ -25,6 +26,8 @@ COMMIT_MESSAGE = "Update NAS inventory"
 COMMIT_TRAILER = "NAS-Inventory: 1"
 GIT_OPERATION = "nas-inventory-ref-operation"
 LOG = logging.getLogger("nas-inventory")
+SUSPECT_NAME = re.compile(r"[\ufffd\udc80-\udcff]|\?{2,}")
+ENCODING_HINT = "check iocharset=utf8 on the CIFS mount"
 
 
 class InventoryError(Exception):
@@ -128,7 +131,7 @@ def directory_handle(path, parent=None):
         yield directory
 
 
-def cifs_mount_id(directory):
+def cifs_mount(directory):
     with os.scandir(directory) as entries:
         next(entries, None)
     if os.name != "posix":
@@ -138,8 +141,11 @@ def cifs_mount_id(directory):
     with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
         for line in mounts:
             fields, filesystem = line.split(" - ", 1)
-            if fields.split()[0] == mount_id and filesystem.split()[0] == "cifs":
-                return mount_id
+            kind, _, options = filesystem.split()
+            if fields.split()[0] == mount_id and kind in ("cifs", "smb3"):
+                charset = next((option[10:] for option in options.split(",")
+                                if option.startswith("iocharset=")), None)
+                return mount_id, charset
     raise InventoryError("NAS path is not on an active CIFS mount")
 
 
@@ -175,30 +181,44 @@ def open_mount(path):
     return directory_handle(path)
 
 
-def render_tree(directory, root_name, stream, mount_id):
+def render_tree(directory, root_name, stream, mount_id, warn=None):
     stream.write(f"{escaped(root_name)}/\n")
     files = directories = 0
 
     def children(current):
+        nonlocal problem
+        problem = "/".join(parts) or "."
         with os.scandir(current) as entries:
             items = []
+            seen = set()
             for entry in entries:
-                is_directory = entry.is_dir(follow_symlinks=False)
-                if os.name == "nt" and is_directory:
-                    is_directory = not (
-                        entry.stat(follow_symlinks=False).st_file_attributes
-                        & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                    )
-                items.append((not is_directory, entry.name))
+                name = entry.name
+                if name in seen:
+                    raise InventoryError(f"duplicate entry at {escaped('/'.join([*parts, name]))}; {ENCODING_HINT}")
+                seen.add(name)
+                if SUSPECT_NAME.search(name) and warn is not None:
+                    warn("/".join([*parts, name]))
+                try:
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    if os.name == "nt" and is_directory:
+                        is_directory = not (
+                            entry.stat(follow_symlinks=False).st_file_attributes
+                            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        )
+                except OSError:
+                    problem = "/".join([*parts, name])
+                    raise
+                items.append((not is_directory, name))
         items.sort()
         return iter((leaf, name, index == len(items) - 1) for index, (leaf, name) in enumerate(items))
 
-    pending = [children(directory)]
     parts = []
+    problem = "."
     prefixes = []
     current = directory
     opened = None
     try:
+        pending = [children(directory)]
         while pending:
             entry = next(pending[-1], None)
             if entry is None:
@@ -219,6 +239,7 @@ def render_tree(directory, root_name, stream, mount_id):
                 continue
             directories += 1
             parts.append(name)
+            problem = "/".join(parts)
             prefixes.append("    " if last else "│   ")
             handle = open_descendant(directory, parts, mount_id) if current is None else (
                 open_descendant(current, (name,), mount_id)
@@ -228,34 +249,82 @@ def render_tree(directory, root_name, stream, mount_id):
                 opened.__exit__(None, None, None)
             opened = handle
             pending.append(children(current))
+    except OSError as error:
+        hint = isinstance(error, FileNotFoundError) or SUSPECT_NAME.search(problem)
+        raise InventoryError(scan_error(error, problem, hint)) from None
     finally:
         if opened is not None:
             opened.__exit__(None, None, None)
     return files, directories
 
 
+def scan_error(error, path, hint):
+    detail = type(error).__name__
+    if error.errno is not None:
+        detail += f", errno={error.errno}"
+    if hint:
+        detail += f"; {ENCODING_HINT}"
+    return f"{escaped(path)}: {detail}"
+
+
 def scan(config, destination):
     started = time.monotonic()
     messages = []
 
-    def report(message):
-        messages.append(message)
-        LOG.info("%s", message)
+    def report(message, warning=False):
+        messages.append(f"WARNING {message}" if warning else message)
+        LOG.log(logging.WARNING if warning else logging.INFO, "%s", message)
+
+    def check_charset(charset):
+        normalized = charset.lower().replace("-", "") if charset else ""
+        if normalized not in ("", "default", "utf8"):
+            raise InventoryError(f"CIFS filename encoding is incompatible; {ENCODING_HINT}")
+        return normalized == "utf8"
+
+    count = 0
+
+    def warn(path):
+        nonlocal count
+        count += 1
+        if count <= 10:
+            report(f"{label}/{escaped(path)}: possibly damaged filename; {ENCODING_HINT}", warning=True)
 
     report(f"Scan started: {datetime.now().astimezone().isoformat(timespec='seconds')}")
     with open_mount(config.mount) as mount:
-        mount_id = cifs_mount_id(mount)
+        mount_id, charset = cifs_mount(mount)
+        verified = check_charset(charset)
+        if not verified:
+            report(f"CIFS filename encoding could not be determined; {ENCODING_HINT}", warning=True)
         for source in config.sources:
-            with open_descendant(mount, source.directory.parts, mount_id):
-                pass
+            label = escaped(str(source.directory))
+            try:
+                with open_descendant(mount, source.directory.parts, mount_id):
+                    if SUSPECT_NAME.search(str(source.directory)):
+                        warn(".")
+            except OSError as error:
+                hint = not verified or isinstance(error, FileNotFoundError)
+                raise InventoryError(f"{label}: {scan_error(error, '.', hint)}") from None
+            except InventoryError as error:
+                raise InventoryError(f"{label}: {error}") from None
         for source in config.sources:
-            with open_descendant(mount, source.directory.parts, mount_id) as directory:
-                with (destination / source.snapshot).open("w", encoding="utf-8", newline="\n") as stream:
-                    files, directories = render_tree(directory, source.directory.name, stream, mount_id)
-                report(f"{escaped(str(source.directory))}: {files} files, {directories} directories")
+            label = escaped(str(source.directory))
+            try:
+                with open_descendant(mount, source.directory.parts, mount_id) as directory:
+                    with (destination / source.snapshot).open("w", encoding="utf-8", newline="\n") as stream:
+                        files, directories = render_tree(directory, source.directory.name, stream, mount_id, warn)
+            except InventoryError as error:
+                raise InventoryError(f"{label}: {error}") from None
+            except OSError as error:
+                raise InventoryError(f"{label}: {scan_error(error, '.', False)}") from None
+            report(f"{label}: {files} files, {directories} directories")
+        if count > 10:
+            report(f"{count - 10} additional suspicious filename warnings omitted", warning=True)
         with open_mount(config.mount) as current:
-            if cifs_mount_id(current) != mount_id:
+            current_id, current_charset = cifs_mount(current)
+            if current_id != mount_id:
                 raise InventoryError("CIFS mount changed during scanning")
+            if not check_charset(current_charset) and verified:
+                report(f"CIFS filename encoding could not be determined; {ENCODING_HINT}", warning=True)
     return messages, time.monotonic() - started
 
 

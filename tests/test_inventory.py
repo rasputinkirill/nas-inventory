@@ -1,4 +1,5 @@
 import io
+from contextlib import nullcontext
 from dataclasses import replace
 import logging
 import os
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, mock_open, patch
 
 import inventory
 
@@ -34,7 +35,7 @@ class RepositoryTests(unittest.TestCase):
             inventory.Source(PurePosixPath("Movies"), "Movies.txt"),
             inventory.Source(PurePosixPath("Music"), "Music.txt"),
         ))
-        self.mock_mount = self.enterContext(patch.object(inventory, "cifs_mount_id", return_value="1"))
+        self.mock_mount = self.enterContext(patch.object(inventory, "cifs_mount", return_value=("1", "utf8")))
         self.mock_directory_mount = self.enterContext(patch.object(inventory, "directory_mount_id", return_value="1"))
 
     def git(self, *args, cwd=None):
@@ -128,7 +129,7 @@ snapshot = "Audio.txt"
         with self.assertRaisesRegex(inventory.InventoryError, "CIFS"):
             inventory.run(self.config)
         self.assertEqual(self.saved(), previous)
-        self.mock_mount.side_effect = ["1", "2"]
+        self.mock_mount.side_effect = [("1", "utf8"), ("2", "utf8")]
         with self.assertRaisesRegex(inventory.InventoryError, "mount changed"):
             inventory.run(self.config)
         self.assertEqual(self.saved(), previous)
@@ -146,13 +147,79 @@ snapshot = "Audio.txt"
             return real_open(path, parent)
 
         with patch.object(inventory, "directory_handle", side_effect=open_directory):
-            with self.assertRaises(PermissionError):
+            with self.assertRaisesRegex(inventory.InventoryError, "Music: unreadable: PermissionError"):
                 inventory.run(self.config)
         self.assertEqual(self.saved(), previous)
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.music.rename(self.mount / "missing")
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(inventory.InventoryError, r"Music: \.: FileNotFoundError, errno=2"):
             inventory.run(self.config)
+        self.assertEqual(self.saved(), previous)
+
+    def test_cifs_encoding_errors_and_unknown_encoding(self):
+        inventory.run(self.config)
+        previous = self.saved()
+        self.mock_mount.return_value = ("1", "cp1251")
+        with self.assertRaisesRegex(inventory.InventoryError, "incompatible.*iocharset=utf8"):
+            inventory.run(self.config)
+        self.assertEqual(self.saved(), previous)
+        self.mock_mount.return_value = ("1", None)
+        with self.assertLogs(inventory.LOG, "WARNING") as logs:
+            inventory.run(self.config)
+        self.assertIn("encoding could not be determined", logs.output[0])
+        self.assertEqual(self.saved(), previous)
+
+    def test_unicode_and_bounded_suspicious_name_warnings(self):
+        for name in ("кино.txt", "漢字🎵.txt", "single-question.txt"):
+            (self.movies / name).touch()
+        with self.assertNoLogs(inventory.LOG, "WARNING"):
+            inventory.run(self.config)
+        for name in ("кино.txt", "漢字🎵.txt"):
+            self.assertIn(name, self.saved()[1].decode())
+        for number in range(12):
+            (self.movies / f"bad-�-{number}").touch()
+        with self.assertLogs(inventory.LOG, "WARNING") as logs:
+            inventory.run(self.config)
+        self.assertEqual(len(logs.output), 11)
+        report = self.saved()[3].decode()
+        self.assertIn("WARNING Movies/bad-�-0", report)
+        self.assertIn("WARNING 2 additional suspicious filename warnings omitted", report)
+
+    def test_missing_nested_directory_has_safe_diagnostics(self):
+        inventory.run(self.config)
+        previous = self.saved()
+        (self.movies / "nested").mkdir()
+        real_open = inventory.directory_handle
+
+        def open_directory(path, parent=None):
+            if path == "nested":
+                raise FileNotFoundError(2, "missing", "/secret\npath")
+            return real_open(path, parent)
+
+        with patch.object(inventory, "directory_handle", side_effect=open_directory):
+            with self.assertRaisesRegex(inventory.InventoryError,
+                                        "Movies: nested: FileNotFoundError, errno=2.*iocharset=utf8") as error:
+                inventory.run(self.config)
+        self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(self.saved(), previous)
+
+    def test_duplicate_entries_abort_publication(self):
+        inventory.run(self.config)
+        previous = self.saved()
+        entry = Mock(name="entry")
+        entry.name = "ambiguous"
+        entry.is_dir.return_value = False
+        real_scandir = os.scandir
+
+        def scandir(path):
+            current = os.fstat(path) if isinstance(path, int) else Path(path).stat()
+            if os.path.samestat(current, self.movies.stat()):
+                return nullcontext(iter((entry, entry)))
+            return real_scandir(path)
+
+        with patch.object(os, "scandir", side_effect=scandir):
+            with self.assertRaisesRegex(inventory.InventoryError, "Movies: duplicate entry at ambiguous"):
+                inventory.run(self.config)
         self.assertEqual(self.saved(), previous)
 
     def test_local_changes_outside_inventory_are_preserved(self):
@@ -582,10 +649,10 @@ sources = tuple(inventory.Source(inventory.PurePosixPath(name), name + '.txt')
                 for name in ('Movies', 'Music'))
 config = inventory.Config(repo, mount, sources)
 real_tree, real_replace = inventory.render_tree, os.replace
-def tree(directory, name, stream, mount_id):
+def tree(directory, name, stream, mount_id, warn):
     if phase == 'scan' and name == 'Music':
         os._exit(79)
-    return real_tree(directory, name, stream, mount_id)
+    return real_tree(directory, name, stream, mount_id, warn)
 
 def replace(source, target):
     real_replace(source, target)
@@ -595,7 +662,7 @@ def replace(source, target):
     if phase == 'publication' and target == repo / 'Movies.txt':
         os._exit(79)
 
-with patch.object(inventory, 'cifs_mount_id', return_value='1'), \\
+with patch.object(inventory, 'cifs_mount', return_value=('1', 'utf8')), \\
      patch.object(inventory, 'directory_mount_id', return_value='1'), \\
      patch.object(inventory, 'render_tree', tree), patch.object(os, 'replace', replace):
     inventory.run(config)
@@ -630,6 +697,24 @@ class FormatAndConfigTests(unittest.TestCase):
     def test_escape(self):
         self.assertEqual(inventory.escaped("a\t\nb\\c\x1b\u2028\udcff"), r"a\x09\x0ab\\c\x1b\u2028\udcff")
 
+    def test_suspicious_filename_patterns(self):
+        for name in ("bad??name", "bad�name", "bad\udcffname"):
+            self.assertIsNotNone(inventory.SUSPECT_NAME.search(name))
+        for name in ("one?mark", "кино", "漢字🎵"):
+            self.assertIsNone(inventory.SUSPECT_NAME.search(name))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mountinfo")
+    def test_cifs_encoding_comes_from_the_effective_mount(self):
+        mountinfo = (
+            "41 20 0:44 / /mnt/nas rw - autofs systemd-1 rw\n"
+            "42 41 0:45 / /mnt/nas ro - cifs //nas/share ro,iocharset=utf8,vers=3.1.1\n"
+            "43 20 0:46 / /mnt/other ro - cifs //nas/other ro,iocharset=cp1251\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(inventory, "directory_mount_id", return_value="42"), \
+                    patch("builtins.open", mock_open(read_data=mountinfo)):
+                self.assertEqual(inventory.cifs_mount(temporary), ("42", "utf8"))
+
     def test_example_config(self):
         if os.name == "nt":
             self.skipTest("example uses Linux absolute paths")
@@ -642,4 +727,4 @@ class FormatAndConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             with inventory.directory_handle(temporary) as directory:
                 with self.assertRaisesRegex(inventory.InventoryError, "CIFS"):
-                    inventory.cifs_mount_id(directory)
+                    inventory.cifs_mount(directory)
