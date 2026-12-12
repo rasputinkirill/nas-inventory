@@ -27,6 +27,7 @@ COMMIT_TRAILER = "NAS-Inventory: 1"
 GIT_OPERATION = "nas-inventory-ref-operation"
 LOG = logging.getLogger("nas-inventory")
 SUSPECT_NAME = re.compile(r"[\ufffd\udc80-\udcff]|\?{2,}")
+UNDECODED_NAME = re.compile(r"[\udc80-\udcff]")
 ENCODING_HINT = "check iocharset=utf8 on the CIFS mount"
 
 
@@ -197,7 +198,7 @@ def render_tree(directory, root_name, stream, mount_id, warn=None):
                     raise InventoryError(f"duplicate entry at {escaped('/'.join([*parts, name]))}; {ENCODING_HINT}")
                 seen.add(name)
                 if SUSPECT_NAME.search(name) and warn is not None:
-                    warn("/".join([*parts, name]))
+                    warn("/".join([*parts, name]), bool(UNDECODED_NAME.search(name)))
                 try:
                     is_directory = entry.is_dir(follow_symlinks=False)
                     if os.name == "nt" and is_directory:
@@ -281,13 +282,13 @@ def scan(config, destination):
             raise InventoryError(f"CIFS filename encoding is incompatible; {ENCODING_HINT}")
         return normalized == "utf8"
 
-    count = 0
+    counts = {False: 0, True: 0}
 
-    def warn(path):
-        nonlocal count
-        count += 1
-        if count <= 10:
-            report(f"{label}/{escaped(path)}: possibly damaged filename; {ENCODING_HINT}", warning=True)
+    def warn(path, undecoded):
+        warning = undecoded or not verified
+        counts[warning] += 1
+        if counts[warning] <= 10:
+            report(f"{label}/{escaped(path)}: possibly damaged filename; {ENCODING_HINT}", warning=warning)
 
     report(f"Scan started: {datetime.now().astimezone().isoformat(timespec='seconds')}")
     with open_mount(config.mount) as mount:
@@ -300,7 +301,7 @@ def scan(config, destination):
             try:
                 with open_descendant(mount, source.directory.parts, mount_id):
                     if SUSPECT_NAME.search(str(source.directory)):
-                        warn(".")
+                        warn(".", bool(UNDECODED_NAME.search(str(source.directory))))
             except OSError as error:
                 hint = not verified or isinstance(error, FileNotFoundError)
                 raise InventoryError(f"{label}: {scan_error(error, '.', hint)}") from None
@@ -317,8 +318,10 @@ def scan(config, destination):
             except OSError as error:
                 raise InventoryError(f"{label}: {scan_error(error, '.', False)}") from None
             report(f"{label}: {files} files, {directories} directories")
-        if count > 10:
-            report(f"{count - 10} additional suspicious filename warnings omitted", warning=True)
+        for warning, count in counts.items():
+            if count > 10:
+                kind = "warnings" if warning else "notices"
+                report(f"{count - 10} additional suspicious filename {kind} omitted", warning=warning)
         with open_mount(config.mount) as current:
             current_id, current_charset = cifs_mount(current)
             if current_id != mount_id:

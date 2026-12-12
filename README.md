@@ -115,21 +115,31 @@ systemctl list-timers nas-inventory.timer
 
 ```sh
 sudo apt install msmtp apparmor-utils
-sudo install -o root -g root -m600 examples/msmtprc.example /root/.msmtprc
-sudoedit /root/.msmtprc
-sudo install -o root -g root -m600 /dev/null /etc/nas-inventory/notifications.env
-sudoedit /etc/nas-inventory/notifications.env
+```
+
+**Если msmtp уже настроен для root**, используйте существующий `/root/.msmtprc` с аккаунтом `default`. Сохраните файл при подключении уведомлений и при обновлении приложения. Если тестовое письмо проходит, действующие правила AppArmor подходят.
+
+**При первой настройке** создайте файл из примера. Команда создаёт его с правами `600` и отказывает, если файл уже существует. В этом случае используйте сценарий для настроенного клиента.
+
+```sh
+sudo sh -c 'umask 077; set -C; cat "$1" > /root/.msmtprc' sh examples/msmtprc.example &&
+  sudoedit /root/.msmtprc
 ```
 
 В `/root/.msmtprc` укажите адрес отправителя Gmail в `from` и `user`, а в `password` подставьте пароль приложения Google. Чтобы создать его, включите двухэтапную аутентификацию и откройте страницу паролей приложений. Пример использует `smtp.gmail.com:465` с TLS с начала соединения. [Пароли приложений Google](https://support.google.com/accounts/answer/185833) · [Настройки Gmail SMTP](https://support.google.com/mail/answer/7126229)
 
-В `/etc/nas-inventory/notifications.env` задайте одну строку `NAS_INVENTORY_MAIL_TO=recipient@example.invalid`. Замените демонстрационный адрес. Отправка выполняется от root. Пользователь NAS Inventory не читает `/root/.msmtprc`.
-
-При включённом AppArmor оставьте профиль msmtp в режиме enforce. Если журнал ядра показывает `DENIED` для `/root/.msmtprc`, добавьте правило `/root/.msmtprc r,` в `/etc/apparmor.d/local/usr.bin.msmtp`. Проверьте, что профиль `/etc/apparmor.d/usr.bin.msmtp` включает этот локальный файл, затем загрузите профиль повторно.
+Подготовьте `notifications.env` перед редактированием. Команда сохраняет содержимое существующего файла и устанавливает владельца `root:root` и права `0600`.
 
 ```sh
-sudo aa-status
-sudo apparmor_parser -r /etc/apparmor.d/usr.bin.msmtp
+sudo sh -c 'umask 077; touch "$1" && chown root:root "$1" && chmod 0600 "$1"' sh /etc/nas-inventory/notifications.env &&
+  sudoedit /etc/nas-inventory/notifications.env
+```
+
+Задайте строку `NAS_INVENTORY_MAIL_TO=recipient@example.invalid` и замените демонстрационный адрес. Отправка выполняется от root. Пользователь NAS Inventory не читает `/root/.msmtprc`.
+
+При включённом AppArmor оставьте профиль msmtp в режиме enforce. Если после тестового письма журнал ядра показывает `DENIED` для `/root/.msmtprc`, добавьте правило `/root/.msmtprc r,` в `/etc/apparmor.d/local/usr.bin.msmtp`. Проверьте, что профиль `/etc/apparmor.d/usr.bin.msmtp` включает этот локальный файл, затем обновите профиль командой `sudo apparmor_parser -r /etc/apparmor.d/usr.bin.msmtp`.
+
+```sh
 printf 'To: recipient@example.invalid\nSubject: NAS Inventory test\n\nSMTP test\n' |
   sudo /usr/bin/msmtp -C /root/.msmtprc -- recipient@example.invalid
 ```
@@ -149,7 +159,7 @@ Drop-in запускает отдельные экземпляры для усп
 2. Повторите проверку с остановленным CIFS из инструкции выше. Должно прийти письмо с темой `NAS Inventory: ERROR`. Восстановите automount.
 3. Временно установите `commits = 1` в `[limits]` и запустите сервис при доступном NAS. При наличии коммита придёт письмо с темой `NAS Inventory: WARNING`. Верните прежний порог.
 
-Ошибки доставки видны в журналах `nas-inventory-notify@success.service` и `nas-inventory-notify@failure.service`. Если интернет недоступен, письмо может не дойти.
+Если журнал не удалось прочитать после сбоя сервиса, аварийное письмо содержит имя устройства, результат и идентификатор запуска с отметкой о недоступности журнала. Ошибки доставки видны в журналах `nas-inventory-notify@success.service` и `nas-inventory-notify@failure.service`. Если интернет недоступен, письмо может не дойти.
 
 
 ## Ручной запуск и журнал
@@ -187,7 +197,7 @@ git -C /var/lib/nas-inventory show HEAD~1:Movies.txt > Movies.recovered.txt
 
 При предупреждении о кодировке или подозрительном имени проверьте `iocharset=utf8` в `/etc/fstab`. После изменения остановите automount и CIFS-монтирование, выполните `sudo systemctl daemon-reload` и снова запустите automount. Несовместимая кодировка, явно указанная ядром, и неоднозначные дубликаты прерывают сканирование до публикации.
 
-Символ замены Unicode, некорректные байты и два или более вопросительных знака подряд могут указывать на проблему с именем. Вопросительные знаки и символ замены могут быть частью настоящего имени. Утилита ограничивает количество таких предупреждений. Обнаружить все потери имён невозможно, поскольку CIFS-клиент может вообще не передать часть записей приложению.
+Символ замены Unicode и два или более вопросительных знака подряд могут быть частью настоящего имени. При подтверждённом UTF-8 они записываются с уровнем `INFO`. При неизвестной кодировке эти признаки дают `WARNING`. Некорректно декодированные байты дают `WARNING` и при подтверждённом UTF-8. Утилита ограничивает количество однотипных сообщений. Обнаружить все потери имён невозможно, поскольку CIFS-клиент может вообще не передать часть записей приложению.
 
 ## Тесты
 

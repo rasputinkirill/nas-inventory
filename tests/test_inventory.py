@@ -178,12 +178,29 @@ snapshot = "Audio.txt"
             self.assertIn(name, self.saved()[1].decode())
         for number in range(12):
             (self.movies / f"bad-�-{number}").touch()
+        with self.assertLogs(inventory.LOG, "INFO") as logs:
+            inventory.run(self.config)
+        self.assertFalse(any(record.levelno >= logging.WARNING for record in logs.records))
+        report = self.saved()[3].decode()
+        self.assertEqual(report.count("Movies/bad-�-"), 10)
+        self.assertIn("2 additional suspicious filename notices omitted", report)
+
+        self.mock_mount.return_value = ("1", None)
+        (self.movies / "changed").touch()
+        with self.assertLogs(inventory.LOG, "WARNING"):
+            inventory.run(self.config)
+        report = self.saved()[3].decode()
+        self.assertEqual(report.count("WARNING Movies/bad-�-"), 10)
+        self.assertIn("WARNING 2 additional suspicious filename warnings omitted", report)
+
+    @unittest.skipUnless(os.name == "posix", "requires byte filenames")
+    def test_undecoded_bytes_warn_even_with_confirmed_utf8(self):
+        with open(os.fsencode(self.movies) + b"/bad-\xff", "wb"):
+            pass
         with self.assertLogs(inventory.LOG, "WARNING") as logs:
             inventory.run(self.config)
-        self.assertEqual(len(logs.output), 11)
-        report = self.saved()[3].decode()
-        self.assertIn("WARNING Movies/bad-�-0", report)
-        self.assertIn("WARNING 2 additional suspicious filename warnings omitted", report)
+        self.assertIn(r"Movies/bad-\udcff", logs.output[0])
+        self.assertIn(rb"WARNING Movies/bad-\udcff", self.saved()[3])
 
     def test_missing_nested_directory_has_safe_diagnostics(self):
         inventory.run(self.config)
