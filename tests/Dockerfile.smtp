@@ -1,0 +1,8 @@
+FROM debian:13-slim
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends msmtp python3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
+COPY scripts/notify.sh scripts/notify.sh
+COPY tests/test_smtp.py tests/test_smtp.py
+CMD ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_smtp.py", "-v"]
