@@ -1,30 +1,156 @@
-﻿# NAS Inventory
+# NAS Inventory
 
 Утилита сохраняет деревья файлов и каталогов NAS в приватном Git-репозитории. Снимки содержат имена и структуру каталогов. Содержимое файлов не читается. Для запуска нужны Linux, Python 3.11+ и Git.
 
-## Установка и настройка
+## Развёртывание на Debian / Armbian
 
-1. Подготовьте системного пользователя `nas-inventory` с домашним каталогом, доступом на чтение к NAS и настроенным SSH Deploy Key с правом записи в приватный репозиторий. Добавьте проверенный ключ хоста GitHub в `known_hosts` этого пользователя.
-2. Убедитесь, что `/mnt/nas/public` настроен как CIFS-ресурс только для чтения с systemd automount. В строке этого ресурса в `/etc/fstab` добавьте `x-systemd.automount,x-systemd.mount-timeout=60s,ro` к имеющимся опциям.
-3. Подготовьте отдельный обычный клон `/var/lib/nas-inventory`, принадлежащий пользователю сервиса. В клоне должна быть выбрана ветка данных, `origin` должен указывать на приватный GitHub-репозиторий. Настройте `user.name` и `user.email` для коммитов. Используйте отдельный клон для ручной работы с Git. Во время запуска и восстановления этот клон должен быть доступен утилите эксклюзивно.
-4. Из каталога исходного кода установите файлы:
+Команды выполняются из каталога исходников. Замените демонстрационные имена, адреса и пути к источникам своими значениями.
 
-   ```sh
-   sudo install -Dm644 inventory.py /opt/nas-inventory/inventory.py
-   sudo install -d -m755 /etc/nas-inventory
-   sudo install -m644 config.example.toml /etc/nas-inventory/config.toml
-   sudo install -m644 systemd/nas-inventory.service systemd/nas-inventory.timer /etc/systemd/system/
-   ```
+### Пользователь сервиса и NAS
 
-5. Отредактируйте `/etc/nas-inventory/config.toml`. Пути `repository` и `mount` должны быть абсолютными. `directory` задаёт путь относительно точки монтирования. Если `snapshot` опущен, имя файла берётся из последнего компонента пути. Например, для `Movies/Archive` получится `Archive.txt`. Имена снимков должны быть уникальными в корне клона. Пороги по умолчанию составляют 1000 коммитов и 100 000 000 байт. Таймауты Git задаются в секундах.
-6. Загрузите и включите таймер:
+```sh
+sudo apt update
+sudo apt install python3 git openssh-client cifs-utils ca-certificates
+sudo useradd --system --user-group --create-home --home-dir /var/lib/nas-inventory-user --shell /usr/sbin/nologin nas-inventory
+sudo install -d -m755 /etc/nas-inventory /mnt/nas/public
+sudo install -o root -g root -m600 /dev/null /etc/nas-inventory/cifs.credentials
+sudoedit /etc/nas-inventory/cifs.credentials
+```
 
-   ```sh
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now nas-inventory.timer
-   ```
+На NAS создайте отдельную учётную запись с правом чтения нужной SMB-папки. Запишите её реквизиты в `/etc/nas-inventory/cifs.credentials`:
 
-Таймер запускает сервис ежедневно в 04:00 по локальному времени устройства и выполняет пропущенный запуск. Полный цикл ограничен 30 минутами, остановка сервиса — 30 секундами.
+```ini
+username=inventory-reader
+password=REPLACE_WITH_NAS_PASSWORD
+```
+
+Добавьте в `/etc/fstab` строку, заменив `nas.example.invalid` и `public`:
+
+```fstab
+//nas.example.invalid/public /mnt/nas/public cifs credentials=/etc/nas-inventory/cifs.credentials,uid=nas-inventory,gid=nas-inventory,file_mode=0400,dir_mode=0500,iocharset=utf8,ro,nosuid,nodev,noexec,_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=60s 0 0
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start mnt-nas-public.automount
+sudo -u nas-inventory ls -la /mnt/nas/public
+findmnt --mountpoint /mnt/nas/public -t cifs -o TARGET,FSTYPE
+```
+
+### Приватный репозиторий GitHub
+
+Создайте приватный репозиторий `nas-inventory-data`, например с начальным README. Сгенерируйте отдельный SSH-ключ без парольной фразы для автоматического запуска. Приватный ключ хранится в домашнем каталоге пользователя сервиса.
+
+```sh
+sudo install -d -o nas-inventory -g nas-inventory -m700 /var/lib/nas-inventory-user/.ssh
+sudo -u nas-inventory ssh-keygen -t ed25519 -N '' -f /var/lib/nas-inventory-user/.ssh/github-nas
+sudo cat /var/lib/nas-inventory-user/.ssh/github-nas.pub
+```
+
+В настройках репозитория откройте **Deploy keys**, добавьте публичный ключ и отметьте **Allow write access**. [Инструкция GitHub](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+
+Создайте `/var/lib/nas-inventory-user/.ssh/config`:
+
+```sshconfig
+Host github-nas
+    HostName github.com
+    HostKeyAlias github.com
+    User git
+    IdentityFile /var/lib/nas-inventory-user/.ssh/github-nas
+    IdentitiesOnly yes
+```
+
+```sh
+sudo chown nas-inventory:nas-inventory /var/lib/nas-inventory-user/.ssh/config
+sudo chmod 600 /var/lib/nas-inventory-user/.ssh/config
+sudo -u nas-inventory -H ssh -T github-nas
+```
+
+При первом подключении сравните отпечаток с опубликованным GitHub и подтвердите ключ только при совпадении. Успешная SSH-аутентификация на GitHub сообщает, что shell недоступен, и возвращает код 1. [Отпечатки GitHub](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+
+```sh
+sudo install -d -o nas-inventory -g nas-inventory -m750 /var/lib/nas-inventory
+sudo -u nas-inventory -H git clone git@github-nas:EXAMPLE-OWNER/nas-inventory-data.git /var/lib/nas-inventory
+sudo -u nas-inventory -H git -C /var/lib/nas-inventory config user.name 'NAS Inventory'
+sudo -u nas-inventory -H git -C /var/lib/nas-inventory config user.email inventory@example.invalid
+sudo -u nas-inventory -H git -C /var/lib/nas-inventory ls-remote origin HEAD
+```
+
+Утилите нужен эксклюзивный доступ к этому клону. Для ручной работы с историей используйте отдельный клон.
+
+### Установка и проверка
+
+```sh
+sudo install -Dm644 inventory.py /opt/nas-inventory/inventory.py
+sudo install -m644 config.example.toml /etc/nas-inventory/config.toml
+sudo install -m644 systemd/nas-inventory.service systemd/nas-inventory.timer /etc/systemd/system/
+sudoedit /etc/nas-inventory/config.toml
+sudo systemctl daemon-reload
+sudo systemctl start nas-inventory.service
+sudo journalctl -u nas-inventory.service -n 100 --no-pager
+sudo -u nas-inventory -H git -C /var/lib/nas-inventory log -1 --stat
+```
+
+В конфигурации укажите абсолютные пути `repository` и `mount`. В секциях `[[sources]]` задайте `directory` относительно точки монтирования. Если `snapshot` опущен, для `Movies/Archive` получится `Archive.txt`. Имена снимков должны быть уникальными. Таймауты Git задаются в секундах.
+
+На GitHub проверьте снимки и `summary_log.txt` в одном коммите. Повторите ручной запуск без изменений и убедитесь, что SHA остался прежним. Добавьте тестовый файл на NAS через отдельную учётную запись с правом записи, снова запустите сервис и проверьте новый коммит. Для проверки отсутствия CIFS остановите сначала automount, затем mount. Запуск сервиса должен сообщить об ошибке и сохранить предыдущий SHA. После проверки восстановите automount.
+
+```sh
+sudo systemctl stop mnt-nas-public.automount
+sudo systemctl stop mnt-nas-public.mount
+sudo systemctl start nas-inventory.service
+sudo journalctl -u nas-inventory.service -n 30 --no-pager
+sudo systemctl start mnt-nas-public.automount
+sudo systemctl enable --now nas-inventory.timer
+systemctl list-timers nas-inventory.timer
+```
+
+Таймер запускает сервис ежедневно в 04:00 по локальному времени и выполняет пропущенный запуск. Полный цикл ограничен 30 минутами, остановка сервиса занимает до 30 секунд.
+
+### Обновление установленной версии
+
+Остановите таймер и дождитесь завершения активного запуска. Из новой версии установите `inventory.py` и основные unit-файлы командами выше. Если подключены уведомления, также обновите `notify.sh` и файлы systemd для уведомлений. Сравните пример с действующим `config.toml` и переносите нужные настройки вручную. Сохраните существующие конфигурацию, клон данных, SSH-ключи и файлы учётных данных. Выполните `sudo systemctl daemon-reload`, проверьте ручной запуск и снова запустите таймер.
+
+## Опциональные почтовые уведомления
+
+```sh
+sudo apt install msmtp apparmor-utils
+sudo install -o root -g root -m600 examples/msmtprc.example /root/.msmtprc
+sudoedit /root/.msmtprc
+sudo install -o root -g root -m600 /dev/null /etc/nas-inventory/notifications.env
+sudoedit /etc/nas-inventory/notifications.env
+```
+
+В `/root/.msmtprc` укажите адрес отправителя Gmail в `from` и `user`, а в `password` подставьте пароль приложения Google. Чтобы создать его, включите двухэтапную аутентификацию и откройте страницу паролей приложений. Пример использует `smtp.gmail.com:465` с TLS с начала соединения. [Пароли приложений Google](https://support.google.com/accounts/answer/185833) · [Настройки Gmail SMTP](https://support.google.com/mail/answer/7126229)
+
+В `/etc/nas-inventory/notifications.env` задайте одну строку `NAS_INVENTORY_MAIL_TO=recipient@example.invalid`. Замените демонстрационный адрес. Отправка выполняется от root. Пользователь NAS Inventory не читает `/root/.msmtprc`.
+
+При включённом AppArmor оставьте профиль msmtp в режиме enforce. Если журнал ядра показывает `DENIED` для `/root/.msmtprc`, добавьте правило `/root/.msmtprc r,` в `/etc/apparmor.d/local/usr.bin.msmtp`. Проверьте, что профиль `/etc/apparmor.d/usr.bin.msmtp` включает этот локальный файл, затем загрузите профиль повторно.
+
+```sh
+sudo aa-status
+sudo apparmor_parser -r /etc/apparmor.d/usr.bin.msmtp
+printf 'To: recipient@example.invalid\nSubject: NAS Inventory test\n\nSMTP test\n' |
+  sudo /usr/bin/msmtp -C /root/.msmtprc -- recipient@example.invalid
+```
+
+После тестового письма подключите уведомления:
+
+```sh
+sudo install -Dm755 scripts/notify.sh /opt/nas-inventory/notify.sh
+sudo install -m644 systemd/nas-inventory-notify@.service /etc/systemd/system/
+sudo install -Dm644 systemd/notifications.conf /etc/systemd/system/nas-inventory.service.d/notifications.conf
+sudo systemctl daemon-reload
+```
+
+Drop-in запускает отдельные экземпляры для успеха и ошибки. Каждый экземпляр читает журнал только своего вызова. Проверьте три сценария:
+
+1. Запустите сервис с доступным NAS и порогами выше текущих значений. При успехе без предупреждений письма нет.
+2. Повторите проверку с остановленным CIFS из инструкции выше. Должно прийти письмо с темой `NAS Inventory: ERROR`. Восстановите automount.
+3. Временно установите `commits = 1` в `[limits]` и запустите сервис при доступном NAS. При наличии коммита придёт письмо с темой `NAS Inventory: WARNING`. Верните прежний порог.
+
+Ошибки доставки видны в журналах `nas-inventory-notify@success.service` и `nas-inventory-notify@failure.service`. Если интернет недоступен, письмо может не дойти.
+
 
 ## Ручной запуск и журнал
 

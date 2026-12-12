@@ -1,0 +1,9 @@
+[Unit]
+Description=NAS Inventory email notifications
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/nas-inventory/notifications.env
+ExecStart=/opt/nas-inventory/notify.sh
+TimeoutStartSec=60s

@@ -1,0 +1,14 @@
+defaults
+auth on
+tls on
+tls_starttls off
+tls_trust_file /etc/ssl/certs/ca-certificates.crt
+
+account gmail
+host smtp.gmail.com
+port 465
+from sender@example.invalid
+user sender@example.invalid
+password REPLACE_WITH_GOOGLE_APP_PASSWORD
+
+account default : gmail
